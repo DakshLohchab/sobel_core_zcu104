@@ -16,6 +16,7 @@ module tb_wrapper;
     logic       s_axis_tready;
     logic       m_axis_tvalid;
     logic       m_axis_tlast;
+    logic       frame_error;
     logic [7:0] m_axis_tdata;
 
     logic [7:0] img_data          [0:NUM_PIXELS-1];
@@ -41,6 +42,7 @@ module tb_wrapper;
         .s_axis_tready (s_axis_tready),
         .m_axis_tvalid (m_axis_tvalid),
         .m_axis_tlast  (m_axis_tlast),
+        .frame_error   (frame_error),
         .m_axis_tdata  (m_axis_tdata)
     );
 
@@ -137,6 +139,9 @@ module tb_wrapper;
     end
 
     // Self-Checking Output Monitor
+    always @(posedge aclk)
+        if (aresetn && frame_error) $fatal(1, "Unexpected frame error");
+
     always @(posedge aclk) begin
         if (aresetn && check_enable && m_axis_tvalid && m_axis_tready) begin
             if (m_axis_tdata !== sobel_data_golden[out_pix_cnt]) begin

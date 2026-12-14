@@ -20,114 +20,134 @@ module sobel_axi_wrapper #(
     output wire       s_axis_tready,
     output wire       m_axis_tvalid,
     output wire       m_axis_tlast,
-    output wire [7:0] m_axis_tdata
+    output reg  [7:0] m_axis_tdata,
+    // Latched on a bad packet until reset or the first beat of a new packet.
+    output reg        frame_error
 );
 
     localparam integer NUM_PIXELS = IMAGE_WIDTH * IMAGE_HEIGHT; // 16384
     localparam integer FLUSH_LEN  = IMAGE_WIDTH + 1;            // 129
 
-    // Sized localparams to prevent 32-bit WIDTHEXPAND warnings in Verilator
-    localparam [14:0] LAST_PIXEL = NUM_PIXELS - 1;              // 15'd16383
-    localparam [7:0]  LAST_FLUSH = FLUSH_LEN - 1;               // 8'd128
+    localparam integer LAST_PIXEL = NUM_PIXELS - 1;
+    localparam integer LAST_FLUSH = FLUSH_LEN - 1;
 
-    localparam [1:0] S_STREAM = 2'd0,
-                     S_FLUSH  = 2'd1,
-                     S_DRAIN  = 2'd2,
-                     S_RESET  = 2'd3;
+    localparam [2:0] S_RESET   = 3'd0,
+                     S_STREAM  = 3'd1,
+                     S_FLUSH   = 3'd2,
+                     S_DRAIN   = 3'd3,
+                     S_SEND    = 3'd4,
+                     S_DISCARD = 3'd5;
 
-    reg [1:0]  state;
-    reg [14:0] int_cnt, out_cnt;
+    reg [2:0]  state;
+    reg [13:0] in_idx, write_idx, read_idx;
     reg [7:0]  flush_cnt;
-    reg [2:0]  reset_cnt;
     reg        core_reset_n;
+    reg        data_valid;
 
-    wire       core_in_valid, core_out_valid;
-    wire [7:0] core_out_data, core_in_data;
+    wire       core_out_valid;
+    wire [7:0] core_out_data;
+    assign s_axis_tready = (state == S_STREAM) || (state == S_DISCARD);
+    wire input_fire = s_axis_tvalid && s_axis_tready;
+    wire core_in_valid = (state == S_STREAM && input_fire) || state == S_FLUSH;
+    wire [7:0] core_in_data = (state == S_STREAM) ? s_axis_tdata : 8'd0;
 
-    // 1. Combinational AXI-Stream & Core Muxing
-    assign s_axis_tready = (state == S_STREAM) && core_reset_n;
+    // Store and forward one 128x128 frame. A bad input packet can be
+    // discarded before any part of its result is exposed to the DMA.
+    // No RAM reset is needed: every address is rewritten before S_SEND.
+    reg [7:0] frame [0:NUM_PIXELS-1];
+    wire capture = core_out_valid &&
+                   (state == S_STREAM || state == S_FLUSH || state == S_DRAIN);
+    assign m_axis_tvalid = data_valid;
+    assign m_axis_tlast = data_valid && (read_idx == LAST_PIXEL[13:0]);
+    wire output_fire = m_axis_tvalid && m_axis_tready;
+    // Synchronous RAM read. Prefetch pixel zero, then advance only when
+    // the current pixel transfers. A stall holds data, valid and last.
+    always @(posedge aclk) begin
+        if (capture)
+            frame[write_idx] <= core_out_data;
+        else if (state == S_SEND && (!data_valid || (output_fire && !m_axis_tlast)))
+            m_axis_tdata <= frame[data_valid ? read_idx + 14'd1 : 14'd0];
+    end
 
-    assign core_in_valid = (state == S_STREAM) ? (s_axis_tvalid && s_axis_tready) :
-                           (state == S_FLUSH)  ? 1'b1 : 1'b0;
-
-    assign core_in_data  = (state == S_STREAM) ? s_axis_tdata : 8'd0;
-
-    assign m_axis_tdata  = core_out_data;
-    assign m_axis_tvalid = core_out_valid;
-    assign m_axis_tlast  = core_out_valid && (out_cnt == LAST_PIXEL);
-
-    // 2. Sequential 4-State FSM & Counters
     always @(posedge aclk or negedge aresetn) begin
         if (!aresetn) begin
             state        <= S_RESET;
-            int_cnt      <= 15'd0;
-            out_cnt      <= 15'd0;
-            flush_cnt    <= 8'd0;
-            reset_cnt    <= 3'd0;
+            in_idx       <= 0;
+            write_idx    <= 0;
+            read_idx     <= 0;
+            flush_cnt    <= 0;
             core_reset_n <= 1'b0;
+            data_valid   <= 1'b0;
+            frame_error  <= 1'b0;
         end else begin
-            // Count valid output pixels exiting top.sv
-            if (core_out_valid) begin
-                if (out_cnt == LAST_PIXEL)
-                    out_cnt <= 15'd0;
-                else
-                    out_cnt <= out_cnt + 15'd1;
-            end
+            if (capture)
+                write_idx <= write_idx + 1'b1;
 
             case (state)
-                // State 0: Stream 16,384 real pixels from DMA into top.sv
-                S_STREAM: begin
-                    core_reset_n <= 1'b1;
-                    if (s_axis_tvalid && s_axis_tready) begin
-                        if (int_cnt == LAST_PIXEL) begin
-                            int_cnt   <= 15'd0;
-                            flush_cnt <= 8'd0;
-                            state     <= S_FLUSH;
-                        end else begin
-                            int_cnt   <= int_cnt + 15'd1;
-                        end
-                    end
-                end
-
-                // State 1: Inject 129 dummy zero pixels to push final row out of lb1
-                S_FLUSH: begin
-                    if (flush_cnt == LAST_FLUSH) begin
-                        flush_cnt <= 8'd0;
-                        state     <= S_DRAIN;
-                    end else begin
-                        flush_cnt <= flush_cnt + 8'd1;
-                    end
-                end
-
-                // State 2: Wait for the 16,384th output pixel to leave sobel_math_core
-                S_DRAIN: begin
-                    if (core_out_valid && (out_cnt == LAST_PIXEL)) begin
-                        reset_cnt <= 3'd0;
-                        state     <= S_RESET;
-                    end
-                end
-
-                // State 3: Pulse core_reset_n low for 4 clocks, then 1 recovery clock
                 S_RESET: begin
-                    int_cnt   <= 15'd0;
-                    out_cnt   <= 15'd0;
-                    flush_cnt <= 8'd0;
-                    if (reset_cnt < 3'd4) begin
+                    in_idx       <= 0;
+                    write_idx    <= 0;
+                    read_idx     <= 0;
+                    flush_cnt    <= 0;
+                    core_reset_n <= 1'b1;
+                    state        <= S_STREAM;
+                end
+
+                S_STREAM: if (input_fire) begin
+                    if (s_axis_tlast != (in_idx == LAST_PIXEL[13:0])) begin
+                        frame_error  <= 1'b1;
                         core_reset_n <= 1'b0;
-                        reset_cnt    <= reset_cnt + 3'd1;
+                        // Early TLAST already delimits the bad packet.
+                        // For missing TLAST, consume through the next
+                        // accepted TLAST (or use aresetn to resynchronize).
+                        state <= s_axis_tlast ? S_RESET : S_DISCARD;
                     end else begin
-                        core_reset_n <= 1'b1;
-                        reset_cnt    <= 3'd0;
-                        state        <= S_STREAM;
+                        frame_error <= 1'b0;
+                        if (s_axis_tlast)
+                            state <= S_FLUSH;
+                        else
+                            in_idx <= in_idx + 1'b1;
                     end
                 end
 
-                default: state <= S_RESET;
+                S_DISCARD: if (input_fire && s_axis_tlast)
+                    state <= S_RESET;
+
+                // Advance the window past the right and bottom borders.
+                S_FLUSH: begin
+                    if (flush_cnt == LAST_FLUSH[7:0])
+                        state <= S_DRAIN;
+                    else
+                        flush_cnt <= flush_cnt + 1'b1;
+                end
+
+                S_DRAIN: if (capture && write_idx == LAST_PIXEL[13:0]) begin
+                    core_reset_n <= 1'b0;
+                    state <= S_SEND;
+                end
+
+                S_SEND: begin
+                    if (!data_valid)
+                        data_valid <= 1'b1;
+                    else if (output_fire) begin
+                        if (m_axis_tlast) begin
+                            data_valid <= 1'b0;
+                            state <= S_RESET;
+                        end else
+                            read_idx <= read_idx + 1'b1;
+                    end
+                end
+
+                default: begin
+                    core_reset_n <= 1'b0;
+                    data_valid <= 1'b0;
+                    state <= S_RESET;
+                end
             endcase
         end
     end
 
-    // 3. Instantiate Verified SystemVerilog Core
+    // Sobel datapath
     top #(
         .IMG_WIDTH  (IMAGE_WIDTH),
         .IMG_HEIGHT (IMAGE_HEIGHT),
